@@ -10,6 +10,10 @@
 //! - `page.next` / `page.prev` / `page.goto` (name)
 //! - `voicemeeter.gain` — Settings: `target` (Strip|Bus), `index` (u32), `step` (f32)
 //! - `voicemeeter.mute` — Settings: `target` (Strip|Bus), `index` (u32)
+//! - `discord.select`   — Settings: `user_id`. Press a populated user key.
+//! - `discord.user_volume` — Settings: optional `step`. Rotate to change selected user volume.
+//! - `discord.user_mute` — toggle local mute of the selected user.
+//! - `discord.users_page` — cycle overflow pages of voice-channel users.
 
 use std::{
     sync::Arc,
@@ -26,6 +30,7 @@ use crate::{
     state::StateInner,
 };
 
+pub mod discord;
 pub mod hotkey;
 pub mod obs;
 pub mod page;
@@ -59,10 +64,12 @@ pub struct ActionContext {
     pub vm: Mutex<Option<()>>,
     pub volume: system_volume::VolumeBackend,
     pub hotkey: Mutex<hotkey::HotkeyBackend>,
+    pub discord: std::sync::Arc<crate::discord::DiscordHub>,
 }
 
 impl ActionContext {
     pub async fn new(state: Arc<StateInner>) -> Self {
+        let discord = state.discord.clone();
         Self {
             state,
             obs: Arc::new(Mutex::new(None)),
@@ -73,7 +80,12 @@ impl ActionContext {
             vm: Mutex::new(None),
             volume: system_volume::VolumeBackend::new(),
             hotkey: Mutex::new(hotkey::HotkeyBackend::new()),
+            discord,
         }
+    }
+
+    pub fn discord(&self) -> Result<&crate::discord::DiscordHub> {
+        Ok(self.discord.as_ref())
     }
 
     pub fn handle(&self) -> crate::state::AppHandle {
@@ -107,6 +119,10 @@ pub async fn dispatch(ctx: &ActionContext, d: Dispatch) -> Result<()> {
         "page.goto" => page::goto(ctx, &d.action).await,
         "voicemeeter.gain" => voicemeeter::gain(ctx, &d.action, d.rotation).await,
         "voicemeeter.mute" => voicemeeter::mute_toggle(ctx, &d.action).await,
+        "discord.select" => discord::select(ctx, &d.action).await,
+        "discord.user_volume" => discord::user_volume(ctx, &d.action, d.rotation).await,
+        "discord.user_mute" => discord::user_mute(ctx, &d.action).await,
+        "discord.users_page" => discord::users_page(ctx, &d.action, d.rotation).await,
         other => {
             warn!("unknown action: {}", other);
             Ok(())

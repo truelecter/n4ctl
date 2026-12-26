@@ -12,7 +12,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::state::AppHandle;
+use crate::{mapping::SlotId, state::AppHandle};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +21,7 @@ pub struct Config {
     pub device: DeviceSection,
     pub obs: Option<ObsConfig>,
     pub voicemeeter: Option<VoicemeeterConfig>,
+    pub discord: Option<DiscordConfig>,
     #[serde(default)]
     pub pages: Vec<Page>,
     #[serde(skip)]
@@ -52,6 +53,40 @@ fn default_vm_flavor() -> String {
     "potato".to_string()
 }
 
+/// Local Discord client RPC (named pipe). Used by `discord_voice` pages.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub client_secret_env: Option<String>,
+    /// Must match a redirect URI on the Discord application. Default `https://localhost`.
+    pub redirect_uri: Option<String>,
+    /// Percent points per encoder tick when changing a selected user's volume (0..=200).
+    #[serde(default = "default_discord_volume_step")]
+    pub volume_step: i32,
+}
+
+fn default_discord_volume_step() -> i32 {
+    5
+}
+
+impl DiscordConfig {
+    pub fn client_secret_value(&self) -> Option<String> {
+        self.client_secret.clone().or_else(|| {
+            self.client_secret_env
+                .as_ref()
+                .and_then(|k| std::env::var(k).ok())
+        })
+    }
+
+    pub fn redirect_uri_value(&self) -> String {
+        self.redirect_uri
+            .clone()
+            .unwrap_or_else(|| "https://localhost".to_string())
+    }
+}
+
 impl Config {
     /// The page shown at startup, and when the open page is gone from the config.
     pub fn default_page(&self) -> Option<&Page> {
@@ -65,8 +100,29 @@ pub struct Page {
     pub name: String,
     #[serde(default)]
     pub default: bool,
+    /// When true, unconfigured keys on this page are filled with users from the
+    /// current Discord voice channel. Press a user to select them; knob 0
+    /// changes how loud you hear that user.
+    #[serde(default)]
+    pub discord_voice: bool,
+    /// Keys to fill with users, e.g. `["key_0", "key_1"]`. Without it, every
+    /// unconfigured key is used.
+    pub discord_users: Option<Vec<String>>,
+    /// Knob that changes the selected user's volume (turn) and mutes them
+    /// (press); the strip tile above it shows the volume. Default `knob_0`.
+    pub discord_volume_knob: Option<String>,
     #[serde(default)]
     pub slots: BTreeMap<String, Slot>,
+}
+
+impl Page {
+    /// Index of the knob, and of the strip tile above it, for user volume.
+    pub fn discord_volume_index(&self) -> u8 {
+        match self.discord_volume_knob.as_deref().and_then(SlotId::parse) {
+            Some(SlotId::Knob(n)) => n,
+            _ => 0,
+        }
+    }
 }
 
 /// Voicemeeter strip/bus to show on a key as a live gain meter (`-60..12` dB bar).
@@ -128,6 +184,42 @@ fn validate(cfg: &Config) -> Result<()> {
     let defaults = cfg.pages.iter().filter(|p| p.default).count();
     if defaults > 1 {
         return Err(anyhow!("more than one page has default=true"));
+    }
+    for page in &cfg.pages {
+        if let Some(knob) = &page.discord_volume_knob {
+            if !page.discord_voice {
+                return Err(anyhow!("page {}: discord_volume_knob needs discord_voice = true", page.name));
+            }
+            if !matches!(SlotId::parse(knob), Some(SlotId::Knob(_))) {
+                return Err(anyhow!("page {}: discord_volume_knob is {knob:?}, expected knob_0 .. knob_3", page.name));
+            }
+            if page.slots.get(knob).is_some_and(|s| s.on_rotate.is_some()) {
+                return Err(anyhow!("page {}: {knob} is discord_volume_knob and also has its own on_rotate", page.name));
+            }
+        }
+        let Some(keys) = &page.discord_users else { continue };
+        if !page.discord_voice {
+            return Err(anyhow!("page {}: discord_users needs discord_voice = true", page.name));
+        }
+        for key in keys {
+            if !matches!(SlotId::parse(key), Some(SlotId::Key(_))) {
+                return Err(anyhow!("page {}: discord_users has {key:?}, expected key_0 .. key_9", page.name));
+            }
+            if page.slots.contains_key(key) {
+                return Err(anyhow!("page {}: {key} is in discord_users and also has its own slot", page.name));
+            }
+        }
+    }
+    let wants_discord = cfg.pages.iter().any(|p| p.discord_voice);
+    if wants_discord {
+        let Some(d) = cfg.discord.as_ref() else {
+            return Err(anyhow!(
+                "a page has discord_voice=true but the [discord] section is missing"
+            ));
+        };
+        if d.client_id.trim().is_empty() {
+            return Err(anyhow!("[discord].client_id is empty"));
+        }
     }
     Ok(())
 }

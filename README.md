@@ -10,6 +10,7 @@ Standalone Rust controller for the **Mirabox N4** and related N4-family devices 
 - **Voicemeeter** (Windows): loads `VoicemeeterRemote64.dll` via `libloading`; path is auto-detected but can be overridden with `dll_path`.
 - **System volume** (Windows): default render endpoint via CoreAudio.
 - **Discord mute**: driven by Discord's own "push-to-mute" keybind — configure the same combo in both the Discord client and `n4ctl`'s `hotkey` action.
+- **Discord voice users**: local Discord RPC. A `discord_voice` page fills itself with people in your current voice channel; press a user to select them, then turn knob 0 to change how loud you hear them.
 
 ## Device layout
 
@@ -61,6 +62,7 @@ Top-level sections:
 - `[device]` — brightness (0..=100), optional asset root dir
 - `[obs]` — `url`, `password` / `password_env`
 - `[voicemeeter]` — `flavor = "banana" | "potato" | "standard"` + optional DLL path
+- `[discord]` — `client_id`, `client_secret` / `client_secret_env`, optional `redirect_uri`, `volume_step`
 
 Then one or more `[[pages]]` tables. The first page (or the one with `default = true`) is shown on startup. Each page has a `[pages.slots]` sub-table keyed by **slot id**:
 
@@ -99,8 +101,46 @@ Swap colours by opening the SVG in any editor — e.g. `fill="#22c55e"` on `mic_
 | `page.next` / `page.prev` | — | Cycle through `[[pages]]`. |
 | `page.cycle` | — | Cycle pages; on `on_rotate` bindings (knobs or `swipe`) it honors the rotation sign. |
 | `page.goto` | `page` (name) | Jump to a named page. |
+| `discord.user_volume` | optional `step` | Change the selected Discord user's listen volume (0–200). Default binding: knob 0 rotate on a `discord_voice` page. |
+| `discord.user_mute` | — | Toggle local mute of the selected Discord user. Default: knob 0 press. |
+| `discord.users_page` | optional `offset` | Cycle overflow pages when the channel has more users than free keys. |
+| `discord.select` | `user_id` | Select a voice-channel user (normally bound automatically). |
 
 Any slot key can be omitted; keys without an `image` just stay blank.
+
+### Discord voice page
+
+A page with `discord_voice = true` fills keys with people currently in your Discord voice channel (you are omitted). List the keys to use in `discord_users`, e.g. `["key_0", "key_1", "key_2"]`; without it every **unconfigured** `key_*` is used. Press a user to select them (highlighted). Turn **knob 0** to change that user's listen volume; press it to local-mute them. Set `discord_volume_knob = "knob_1"` to use another knob. Nobody is selected until you press someone. Pressing the already-selected user also toggles local mute. If the channel has more users than user keys, the last of them becomes **MORE**; pressing it or swiping the strip shows the next group. The strip tile above the volume knob, unless configured, shows the selected user's volume. Discord's RPC has no separate volume for a user's stream.
+
+Configured slots on that page keep their own images and actions, so you can still put `page.next` on `key_9`.
+
+Discord only allows this through a **local RPC** application that you own (or are a tester on):
+
+1. Open [Discord Developer Portal](https://discord.com/developers/applications) and create an application.
+2. OAuth2 → add redirect URI `https://localhost`.
+3. Copy the Client ID and Client Secret.
+4. If the app is not RPC-approved, add your Discord account under the application's testers (required for `rpc` / `rpc.voice.*`).
+5. Put the credentials in config:
+
+```toml
+[discord]
+client_id = "YOUR_CLIENT_ID"
+client_secret_env = "DISCORD_CLIENT_SECRET"   # or client_secret = "..."
+# redirect_uri = "https://localhost"
+# volume_step = 5
+
+[[pages]]
+name = "discord"
+discord_voice = true
+discord_users = ["key_0", "key_1", "key_2", "key_3", "key_4"]   # top row
+discord_volume_knob = "knob_0"
+
+[pages.slots.key_9]
+image = "assets/next_page.svg"
+on_press = { action = "page.next" }
+```
+
+The Discord desktop app must be running. On first connect, approve the authorization prompt in Discord (or n4ctl uses the stored token in `~/.n4ctl/discord_auth.json` after that). Only one local app can own Discord voice settings at a time — close the official Stream Deck Discord plugin if volume changes are ignored.
 
 ## Build
 

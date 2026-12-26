@@ -50,6 +50,8 @@ pub struct StateInner {
     /// Held while painting the page, so quick page changes (e.g. from a knob)
     /// never interleave keys of two pages on the device.
     pub render_lock: Mutex<()>,
+    /// Bumped per Discord repaint request, so a burst of them paints only once.
+    pub discord_refresh_seq: AtomicU64,
     /// Cancelled when the device session ends. Background tasks that hold this
     /// state must stop on it, or they outlive a device reconnect.
     pub closed: CancellationToken,
@@ -59,6 +61,8 @@ pub struct StateInner {
     pub vm_mute_poll_started: AtomicBool,
     /// Wakes volume meter background tasks right after encoder-driven level changes.
     pub volume_meter_wake: Notify,
+    /// Discord RPC snapshot + command hub (always present; idle without `[discord]`).
+    pub discord: std::sync::Arc<crate::discord::DiscordHub>,
 }
 
 impl StateInner {
@@ -127,16 +131,23 @@ impl AppState {
             slot_tasks: std::sync::Mutex::new(HashMap::new()),
             gif_display_epoch: AtomicU64::new(0),
             render_lock: Mutex::new(()),
+            discord_refresh_seq: AtomicU64::new(0),
             closed: CancellationToken::new(),
             action_ctx: StdMutex::new(None),
             vm_mute_poll_started: AtomicBool::new(false),
             volume_meter_wake: Notify::new(),
+            discord: crate::discord::DiscordHub::new(),
         });
 
         let ctx = Arc::new(ActionContext::new(inner.clone()).await);
         if let Ok(mut slot) = inner.action_ctx.lock() {
             *slot = Some(Arc::downgrade(&ctx));
         }
+        crate::discord::spawn(
+            inner.discord.clone(),
+            AppHandle { inner: inner.clone() },
+            inner.closed.clone(),
+        );
         // Mute icons need the poll even on a page without a Voicemeeter meter.
         #[cfg(windows)]
         if has_vm_mute {
@@ -214,14 +225,77 @@ impl AppState {
         let page_name = self.handle.inner.current_page.lock().await.clone();
         let page = cfg.pages.iter().find(|p| p.name == page_name)?;
         let (slot_id, action) = match ev {
-            InputEvent::Press(id) => (*id, slot_for(page, *id)?.on_press.clone()),
-            InputEvent::Release(id) => (*id, slot_for(page, *id)?.on_release.clone()),
-            InputEvent::Rotate(id, _) => (*id, slot_for(page, *id)?.on_rotate.clone()),
+            InputEvent::Press(id) => (
+                *id,
+                slot_for(page, *id)
+                    .and_then(|s| s.on_press.clone())
+                    .or(self.discord_default_action(page, *id, true, false).await),
+            ),
+            InputEvent::Release(id) => (*id, slot_for(page, *id).and_then(|s| s.on_release.clone())),
+            InputEvent::Rotate(id, _) => (
+                *id,
+                slot_for(page, *id)
+                    .and_then(|s| s.on_rotate.clone())
+                    .or(self.discord_default_action(page, *id, false, true).await),
+            ),
         };
         let spec = action?;
         let rotate = if let InputEvent::Rotate(_, v) = ev { Some(*v as i32) } else { None };
         Some((slot_id, spec, rotate))
     }
+
+    async fn discord_default_action(
+        &self,
+        page: &crate::config::Page,
+        slot: SlotId,
+        press: bool,
+        rotate: bool,
+    ) -> Option<crate::config::ActionSpec> {
+        if !page.discord_voice {
+            return None;
+        }
+        let snap = self.handle.inner.discord.snapshot().await;
+        if rotate {
+            return match slot {
+                SlotId::Knob(n) if n == page.discord_volume_index() => {
+                    Some(action_spec("discord.user_volume", &[]))
+                }
+                SlotId::Swipe => Some(action_spec("discord.users_page", &[])),
+                _ => None,
+            };
+        }
+        if !press {
+            return None;
+        }
+        match slot {
+            SlotId::Knob(n) if n == page.discord_volume_index() => {
+                Some(action_spec("discord.user_mute", &[]))
+            }
+            SlotId::Key(_) => {
+                let roles = crate::discord::key_assignments(page, &snap);
+                match roles.get(&slot) {
+                    Some(crate::discord::DiscordKeyRole::Member(m)) => Some(action_spec(
+                        "discord.select",
+                        &[("user_id", toml::Value::String(m.user_id.clone()))],
+                    )),
+                    Some(crate::discord::DiscordKeyRole::Pager { .. }) => {
+                        Some(action_spec("discord.users_page", &[("offset", toml::Value::Integer(1))]))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn action_spec(action: &str, extra: &[(&str, toml::Value)]) -> crate::config::ActionSpec {
+    let mut t = toml::Table::new();
+    t.insert("action".into(), toml::Value::String(action.to_string()));
+    for (k, v) in extra {
+        t.insert((*k).to_string(), v.clone());
+    }
+    t
 }
 
 fn slot_for(page: &crate::config::Page, slot: SlotId) -> Option<&Slot> {
@@ -336,6 +410,31 @@ impl AppHandle {
         self.inner.config.load_full().device.brightness.unwrap_or(60)
     }
 
+    pub fn inner_config(&self) -> Arc<Config> {
+        self.inner.config.load_full()
+    }
+
+    /// Repaint auto-populated Discord keys when voice-channel membership or
+    /// selection changes. No-ops unless the current page is `discord_voice`.
+    pub async fn refresh_discord_page(&self) {
+        let seq = self.inner.discord_refresh_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _render = self.inner.render_lock.lock().await;
+        if self.inner.discord_refresh_seq.load(Ordering::Acquire) != seq {
+            return; // a newer request is waiting and will paint the latest state
+        }
+        let cfg = self.inner.config.load_full();
+        let page_name = self.inner.current_page.lock().await.clone();
+        let Some(page) = cfg.pages.iter().find(|p| p.name == page_name) else {
+            return;
+        };
+        if !page.discord_voice {
+            return;
+        }
+        if let Err(e) = self.paint_discord_slots(page).await {
+            warn!("discord page refresh: {e:?}");
+        }
+    }
+
     pub(crate) fn action_context(&self) -> Option<Arc<ActionContext>> {
         let guard = self.inner.action_ctx.lock().ok()?;
         guard.as_ref()?.upgrade()
@@ -440,6 +539,99 @@ impl AppHandle {
             let kind = classify_slot(&cfg, &page.name, slot_cfg, *states.get(&slot_id).unwrap_or(&0));
             self.paint_slot(slot_id, image_idx, kind, this_epoch, true).await;
         }
+        if page.discord_voice {
+            self.paint_discord_slots(page).await?;
+        }
+        self.inner.device.flush().await.ok();
+        Ok(())
+    }
+
+    async fn paint_discord_slots(&self, page: &crate::config::Page) -> Result<()> {
+        let snap = self.inner.discord.snapshot().await;
+        let roles = crate::discord::key_assignments(page, &snap);
+        let fmt = render::key_format();
+        let selected = snap.selected_user_id.as_deref();
+
+        let show_status = !matches!(
+            snap.status,
+            crate::discord::DiscordStatus::Ready | crate::discord::DiscordStatus::NoVoice
+        ) || (matches!(snap.status, crate::discord::DiscordStatus::NoVoice)
+            && snap.members.is_empty());
+
+        let mut status_painted = false;
+        let mut keys: Vec<SlotId> = roles.keys().copied().collect();
+        keys.sort_by_key(|id| match id {
+            SlotId::Key(n) => *n,
+            _ => 255,
+        });
+
+        for slot_id in keys {
+            let Some(image_idx) = slot_id.image_index() else {
+                continue;
+            };
+            if let Some(h) = lock_sync(&self.inner.slot_tasks).remove(&slot_id) {
+                h.abort();
+            }
+            let img = if show_status && !status_painted {
+                status_painted = true;
+                let subtitle = match &snap.status {
+                    crate::discord::DiscordStatus::Error(e) => e.as_str(),
+                    crate::discord::DiscordStatus::NeedAuth => "approve in Discord",
+                    crate::discord::DiscordStatus::NoVoice => "join a channel",
+                    crate::discord::DiscordStatus::Connecting => "connecting",
+                    _ => snap.channel_name.as_deref().unwrap_or(""),
+                };
+                render::render_discord_status_tile(snap.status.label(), subtitle)
+            } else if show_status {
+                render::render_discord_empty_tile()
+            } else if snap.members.is_empty() && !status_painted {
+                status_painted = true;
+                render::render_discord_status_tile(
+                    "ALONE",
+                    snap.channel_name.as_deref().unwrap_or("voice"),
+                )
+            } else {
+                match roles.get(&slot_id) {
+                    Some(crate::discord::DiscordKeyRole::Member(m)) => {
+                        render::render_discord_user_tile(
+                            &m.name,
+                            m.volume,
+                            selected == Some(m.user_id.as_str()),
+                            m.mute,
+                            m.speaking,
+                        )
+                    }
+                    Some(crate::discord::DiscordKeyRole::Pager { page, pages }) => {
+                        render::render_discord_status_tile("MORE", &format!("{page}/{pages}"))
+                    }
+                    _ => render::render_discord_empty_tile(),
+                }
+            };
+            if let Err(e) = self.inner.device.set_button_image(image_idx, fmt, img).await {
+                warn!("set_button_image discord {slot_id:?} (idx={image_idx}): {e}");
+            }
+        }
+
+        let strip = SlotId::Strip(page.discord_volume_index());
+        if !page.slots.contains_key(&strip.to_config_key()) {
+            if let Some(image_idx) = strip.image_index() {
+                if let Some(h) = lock_sync(&self.inner.slot_tasks).remove(&strip) {
+                    h.abort();
+                }
+                // The status is on the first user key; here only what the knob does.
+                let img = render::render_discord_volume_meter(
+                    crate::discord::selected_member(&snap)
+                        .map(|m| (m.name.as_str(), m.volume, m.mute)),
+                    !snap.members.is_empty(),
+                );
+                let _ = self
+                    .inner
+                    .device
+                    .set_button_image(image_idx, fmt, img)
+                    .await;
+            }
+        }
+
         self.inner.device.flush().await.ok();
         Ok(())
     }

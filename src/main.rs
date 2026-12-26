@@ -2,6 +2,7 @@ mod actions;
 mod cli;
 mod config;
 mod device;
+mod discord;
 mod inputs;
 mod mapping;
 mod power_session;

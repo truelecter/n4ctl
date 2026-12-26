@@ -361,7 +361,166 @@ fn draw_level_meter(
     });
     img
 }
+/// Discord voice-channel user tile: name, listen volume, selection / mute / speaking.
+pub fn render_discord_user_tile(
+    name: &str,
+    volume: i32,
+    selected: bool,
+    mute: bool,
+    speaking: bool,
+) -> DynamicImage {
+    let (tw, th) = key_size_u32();
+    let bg = if selected {
+        Rgb([28u8, 32u8, 72u8])
+    } else {
+        Rgb([12u8, 14u8, 22u8])
+    };
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(tw, th, bg);
 
+    let border = if speaking {
+        Rgb([72u8, 200u8, 130u8])
+    } else if selected {
+        Rgb([88u8, 101u8, 242u8])
+    } else {
+        Rgb([48u8, 52u8, 68u8])
+    };
+    rect_fill(&mut img, 0, 0, tw, 3, border);
+    rect_fill(&mut img, 0, th - 3, tw, 3, border);
+    rect_fill(&mut img, 0, 0, 3, th, border);
+    rect_fill(&mut img, tw - 3, 0, 3, th, border);
+
+    let name_color = if mute {
+        Rgb([160u8, 90u8, 90u8])
+    } else {
+        Rgb([235u8, 235u8, 235u8])
+    };
+    blit_user_name(&mut img, name, 27, name_color);
+
+    let level = (volume.clamp(0, 200) as f32) / 200.0;
+    let bx = 10u32;
+    let bw = tw.saturating_sub(20);
+    let by = 48u32;
+    let bh = 16u32;
+    let inner = draw_bar(
+        &mut img,
+        bx,
+        by,
+        bw,
+        bh,
+        Rgb([42u8, 42u8, 42u8]),
+        Rgb([130u8, 130u8, 130u8]),
+    );
+    let fill = if mute {
+        Rgb([120u8, 50u8, 50u8])
+    } else if volume > 100 {
+        Rgb([240u8, 160u8, 50u8])
+    } else {
+        Rgb([88u8, 101u8, 242u8])
+    };
+    draw_bar_fill_solid(&mut img, inner, level, fill);
+
+    let value = if mute {
+        "MUTE".to_string()
+    } else {
+        format!("{:>3}%", volume.clamp(0, 200))
+    };
+    blit_text_centered_row(&mut img, &value, 74, 2, Rgb([228u8, 228u8, 228u8]), 1);
+
+    DynamicImage::ImageRgb8(img)
+}
+
+/// User key with nobody on it: a dim person outline in the frame of a user tile.
+pub fn render_discord_empty_tile() -> DynamicImage {
+    let (tw, th) = key_size_u32();
+    let frame = Rgb([30u8, 33u8, 44u8]);
+    let person = Rgb([46u8, 50u8, 66u8]);
+    let (cx, cy) = (tw as f32 / 2.0, th as f32 / 2.0);
+    let img = ImageBuffer::from_fn(tw, th, |x, y| {
+        if x < 3 || y < 3 || x >= tw - 3 || y >= th - 3 {
+            return frame;
+        }
+        let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+        let head = dx.hypot(dy + 14.0) <= 13.0;
+        let shoulders = (dx / 25.0).hypot((dy - 27.0) / 22.0) <= 1.0 && dy <= 27.0;
+        if head || shoulders { person } else { Rgb([12u8, 14u8, 22u8]) }
+    });
+    DynamicImage::ImageRgb8(img)
+}
+
+/// Status / pager tile used on a `discord_voice` page.
+pub fn render_discord_status_tile(title: &str, subtitle: &str) -> DynamicImage {
+    let (tw, th) = key_size_u32();
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_pixel(tw, th, Rgb([12u8, 14u8, 22u8]));
+    blit_text_centered_row(&mut img, title, 22, 2, Rgb([88u8, 101u8, 242u8]), 1);
+    if !subtitle.is_empty() {
+        let text = truncate_label(subtitle, usize::MAX);
+        // 1.5x when every word fits a line whole, otherwise small.
+        let large = wrap_words(&text, NAME_LINE);
+        let fits = large.len() <= 3 && text.split_whitespace().all(|w| w.len() <= NAME_LINE);
+        let (lines, num, den) = if fits { (large, 3, 2) } else { (wrap_words(&text, 11), 1, 1) };
+        let char_px = 8 * num / den;
+        for (i, line) in lines.iter().take(4).enumerate() {
+            let width = line.len() as u32 * (char_px + 1) - 1;
+            let x = tw.saturating_sub(width) / 2;
+            let y = 50 + i as u32 * (char_px + 4);
+            blit_text_scaled_rational(&mut img, line, x, y, num, den, Rgb([180u8, 180u8, 190u8]), 1);
+        }
+    }
+    DynamicImage::ImageRgb8(img)
+}
+
+/// Break ASCII text into lines of at most `width`, splitting only longer words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => {
+                let chars: Vec<char> = word.chars().collect();
+                lines.extend(chars.chunks(width).map(|c| c.iter().collect::<String>()));
+            }
+        }
+    }
+    lines
+}
+
+/// Strip tile above the user volume knob, in the look of the other volume tiles
+/// plus the name: the selected user's `(name, volume 0..=200, muted)`. With nobody
+/// selected: a hint to pick someone, or dashes when there is nobody to pick.
+pub fn render_discord_volume_meter(
+    user: Option<(&str, i32, bool)>,
+    can_select: bool,
+) -> DynamicImage {
+    const TITLE: &str = "VOICE";
+    let img = match user {
+        Some((name, volume, mute)) => {
+            let volume = volume.clamp(0, 200);
+            let level = volume as f32 / 200.0;
+            let mut img = if mute {
+                draw_level_meter(TITLE, "MUTE", level, METER_VALUE_COLOR, Some(Rgb([120u8, 50u8, 50u8])))
+            } else {
+                draw_level_meter(TITLE, &format!("{volume}%"), level, METER_VALUE_COLOR, None)
+            };
+            let name = truncate_label(name, 12);
+            blit_text_centered_row(&mut img, &name, 96, 1, Rgb([200u8, 200u8, 210u8]), 1);
+            img
+        }
+        None if can_select => {
+            let mut img = draw_level_meter(TITLE, "", 0.0, METER_VALUE_COLOR, None);
+            for (y, line) in [(31, "select a"), (47, "person")] {
+                let x = img.width().saturating_sub(line.len() as u32 * 13 - 1) / 2;
+                blit_text_scaled_rational(&mut img, line, x, y, 3, 2, Rgb([240u8, 160u8, 50u8]), 1);
+            }
+            img
+        }
+        None => draw_level_meter(TITLE, "--", 0.0, METER_DIM_COLOR, None),
+    };
+    DynamicImage::ImageRgb8(img)
+}
 /// Which page is showing: its name over one dot per page, the current one lit.
 /// Too many pages for dots show as `3/12`.
 pub fn render_page_indicator(name: &str, index: usize, count: usize) -> DynamicImage {
@@ -405,6 +564,63 @@ pub fn render_page_indicator(name: &str, index: usize, count: usize) -> DynamicI
         blit_text_centered_row(&mut img, &format!("{}/{count}", index + 1), y, 2, accent, 1);
     }
     DynamicImage::ImageRgb8(img)
+}
+
+/// Longest name line that fits a tile at 1.5x.
+const NAME_LINE: usize = 8;
+
+/// Draw a user name centered on `center_y`: large when short, otherwise smaller
+/// and on two lines when needed.
+fn blit_user_name(
+    img: &mut ImageBuffer<Rgb<u8>, Vec<u8>>,
+    name: &str,
+    center_y: u32,
+    fg: Rgb<u8>,
+) {
+    let lines = wrap_name(name);
+    if lines.len() == 1 && lines[0].chars().count() <= 6 {
+        blit_text_centered_row(img, &lines[0], center_y - 8, 2, fg, 1);
+        return;
+    }
+    let (char_px, line_gap) = (12u32, 4u32);
+    let n = lines.len() as u32;
+    let mut y = center_y - (n * (char_px + line_gap) - line_gap) / 2;
+    for line in &lines {
+        let width = line.chars().count() as u32 * (char_px + 1) - 1;
+        let x = img.width().saturating_sub(width) / 2;
+        blit_text_scaled_rational(img, line, x, y, 3, 2, fg, 1);
+        y += char_px + line_gap;
+    }
+}
+
+/// Split a name into one or two lines of at most [`NAME_LINE`] characters,
+/// preferably at a separator. Names too long even for that end in `..`.
+fn wrap_name(name: &str) -> Vec<String> {
+    let mut chars: Vec<char> = truncate_label(name.trim(), usize::MAX).chars().collect();
+    let n = chars.len();
+    if n <= NAME_LINE {
+        return vec![chars.into_iter().collect()];
+    }
+    for i in (1..=NAME_LINE).rev() {
+        // A space disappears at the break; other separators stay on line one.
+        let (first_end, second_start) = match chars[i] {
+            ' ' => (i, i + 1),
+            '_' | '-' | '.' if i < NAME_LINE => (i + 1, i + 1),
+            _ => continue,
+        };
+        if (1..=NAME_LINE).contains(&(n - second_start)) {
+            return vec![
+                chars[..first_end].iter().collect(),
+                chars[second_start..].iter().collect(),
+            ];
+        }
+    }
+    if n > 2 * NAME_LINE {
+        chars.truncate(2 * NAME_LINE - 2);
+        chars.extend(['.', '.']);
+    }
+    let (first, second) = chars.split_at(chars.len().div_ceil(2));
+    vec![first.iter().collect(), second.iter().collect()]
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
@@ -475,4 +691,30 @@ fn load_svg(path: &Path, w: u32, h: u32) -> Result<DynamicImage> {
     let buf = image::RgbaImage::from_raw(w, h, rgba)
         .ok_or_else(|| anyhow!("could not build rgba image"))?;
     Ok(DynamicImage::ImageRgba8(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_breaks_between_words() {
+        assert_eq!(wrap_words("join a channel", 8), ["join a", "channel"]);
+        assert_eq!(wrap_words("abcdefghijk", 8), ["abcdefgh", "ijk"]);
+    }
+
+    #[test]
+    fn names_wrap_within_the_tile() {
+        assert_eq!(wrap_name("Bob"), ["Bob"]);
+        assert_eq!(wrap_name("truelect"), ["truelect"]);
+        assert_eq!(wrap_name("truelecter"), ["truel", "ecter"]);
+        assert_eq!(wrap_name("John Smithson"), ["John", "Smithson"]);
+        assert_eq!(wrap_name("dark_knight"), ["dark_", "knight"]);
+        assert_eq!(wrap_name("averyveryverylongname"), ["averyver", "yveryl.."]);
+        for name in ["a b c d e f g h i j k", "12345678 ", "_________", "x-y-z-x-y-z-x-y-z", ""] {
+            let lines = wrap_name(name);
+            assert!(lines.len() <= 2, "{name:?}");
+            assert!(lines.iter().all(|l| (1..=NAME_LINE).contains(&l.chars().count())), "{name:?}: {lines:?}");
+        }
+    }
 }

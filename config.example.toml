@@ -41,6 +41,15 @@ password_env = "OBS_PASSWORD"   # set the env var; or use `password = "..."` dir
 [voicemeeter]
 flavor = "potato"
 
+# Local Discord RPC. Create an application at
+# https://discord.com/developers/applications , add redirect URI
+# https://localhost , and put your account on the app tester list.
+# [discord]
+# client_id = "YOUR_CLIENT_ID"
+# client_secret_env = "DISCORD_CLIENT_SECRET"
+# redirect_uri = "https://localhost"
+# volume_step = 5
+
 # --- Pages ------------------------------------------------------------------
 
 [[pages]]
@@ -123,3 +132,19 @@ on_press = { action = "hotkey", keys = ["MediaNextTrack"] }
 [pages.slots.key_9]
 image = "assets/prev_page.svg"
 on_press = { action = "page.prev" }
+
+# --- Discord voice users ----------------------------------------------------
+# The `discord_users` keys fill with people in your current voice channel
+# (leave it out to use every unconfigured key).
+# Press a user to select them, `discord_volume_knob` (default knob_0) changes how
+# loud you hear them; pressing it (or the selected user again) local-mutes them.
+#
+# [[pages]]
+# name = "discord"
+# discord_voice = true
+# discord_users = ["key_0", "key_1", "key_2", "key_3", "key_4"]
+# discord_volume_knob = "knob_0"
+#
+# [pages.slots.key_9]
+# image = "assets/next_page.svg"
+# on_press = { action = "page.next" }
