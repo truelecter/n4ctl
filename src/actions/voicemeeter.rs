@@ -41,11 +41,11 @@ impl VmTarget {
         }
     }
 
-    /// Compact label for on-display meters: `"S0"` / `"B1"`.
+    /// Title for on-display meters: `"STRIP 0"` / `"BUS 1"`.
     pub fn label(&self) -> String {
         match *self {
-            VmTarget::Strip(i) => format!("S{i}"),
-            VmTarget::Bus(i) => format!("B{i}"),
+            VmTarget::Strip(i) => format!("STRIP {i}"),
+            VmTarget::Bus(i) => format!("BUS {i}"),
         }
     }
 

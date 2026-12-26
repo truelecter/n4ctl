@@ -282,37 +282,12 @@ fn blit_text_centered_row(
     blit_text_scaled_rational(img, text, x0, y, scale, 1, fg, gap);
 }
 
-/// Default playback volume 0.0..=1.0: centered `SYS`, horizontal bar below, then `000%`.
+/// Default playback volume 0.0..=1.0 as a percentage.
 pub fn render_system_volume_meter(level: f32) -> DynamicImage {
     let level = level.clamp(0.0, 1.0);
-    let (tw, th) = key_size_u32();
-    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(tw, th, Rgb([0u8, 0u8, 0u8]));
-    let fg_label = Rgb([200u8, 200u8, 200u8]);
-    let label_y = 4u32;
-    let label_scale = 2u32;
-    blit_text_centered_row(&mut img, "SYS", label_y, label_scale, fg_label, 2);
-
-    let bx = 10u32;
-    let bw = tw.saturating_sub(20);
-    let by = label_y + 8 * label_scale + 6;
-    let bh = 22u32;
-    let track = Rgb([42u8, 42u8, 42u8]);
-    let border = Rgb([130u8, 130u8, 130u8]);
-    let inner = draw_bar(&mut img, bx, by, bw, bh, track, border);
-
-    let r = (255.0 * level) as u8;
-    let g = (200.0 * (1.0 - level)) as u8;
-    let fill_rgb = Rgb([r, g.saturating_add(40), 48u8]);
-    draw_bar_fill_solid(&mut img, inner, level, fill_rgb);
-
-    let pct = (level * 100.0).round().clamp(0.0, 100.0) as i32;
-    let value = format!("{pct:03}%");
-    let y_val = by + bh + 8;
-    blit_text_centered_row(&mut img, &value, y_val, 3, Rgb([228u8, 228u8, 228u8]), 2);
-
-    DynamicImage::ImageRgb8(img)
+    let pct = (level * 100.0).round() as i32;
+    DynamicImage::ImageRgb8(draw_level_meter("SYSTEM", &format!("{pct}%"), level, METER_VALUE_COLOR, None))
 }
-
 const VM_GAIN_MIN_DB: f32 = -60.0;
 const VM_GAIN_MAX_DB: f32 = 12.0;
 /// dB at which the bar color starts blending from green toward red.
@@ -336,75 +311,55 @@ fn vm_bar_color_for_db(db: f32) -> Rgb<u8> {
     }
 }
 
-/// Voicemeeter `Gain` in dB (`VM_GAIN_MIN_DB`..=`VM_GAIN_MAX_DB`): black tile; **top** = rounded dB (centered);
-/// **next row** = strip/bus id (e.g. `B0`) **left** at ~1.5× scale, horizontal meter **right**; stack vertically centered.
-/// Fill is a horizontal gradient by position on the scale: green through −15 dB, then green→red to +12 dB.
+/// Voicemeeter `Gain` in dB (`VM_GAIN_MIN_DB`..=`VM_GAIN_MAX_DB`), rounded; `label` is the strip/bus name (e.g. `BUS 0`).
 pub fn render_voicemeeter_gain_meter(db: f32, label: &str) -> DynamicImage {
     let db = db.clamp(VM_GAIN_MIN_DB, VM_GAIN_MAX_DB);
     let span = VM_GAIN_MAX_DB - VM_GAIN_MIN_DB;
     let n = ((db - VM_GAIN_MIN_DB) / span).clamp(0.0, 1.0);
+    let value = format!("{}", db.round() as i32);
+    DynamicImage::ImageRgb8(draw_level_meter(label, &value, n, METER_VALUE_COLOR, None))
+}
+
+const METER_VALUE_COLOR: Rgb<u8> = Rgb([228u8, 228u8, 228u8]);
+const METER_DIM_COLOR: Rgb<u8> = Rgb([90u8, 90u8, 98u8]);
+
+/// Shared look of the volume tiles, top to bottom: dim `title`, large `value`, and
+/// a bar filled to `level` (0.0..=1.0). The bar is `flat_fill`, or by default green
+/// for the first 5/8 (-15 dB on Voicemeeter), then blending to red.
+fn draw_level_meter(
+    title: &str,
+    value: &str,
+    level: f32,
+    value_color: Rgb<u8>,
+    flat_fill: Option<Rgb<u8>>,
+) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
     let (tw, th) = key_size_u32();
-    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(tw, th, Rgb([0u8, 0u8, 0u8]));
+    let mut img = ImageBuffer::from_pixel(tw, th, Rgb([0u8, 0u8, 0u8]));
 
-    let db_i = db.round() as i32;
-    let value_str = format!("{db_i}");
-    let val_scale = 3u32;
-    let val_gap = 2u32;
-    let val_h = 8 * val_scale;
+    let n = title.chars().count() as u32;
+    if n <= 6 {
+        blit_text_centered_row(&mut img, title, 6, 2, METER_DIM_COLOR, 1);
+    } else {
+        let x = tw.saturating_sub(n * 13 - 1) / 2;
+        blit_text_scaled_rational(&mut img, title, x, 8, 3, 2, METER_DIM_COLOR, 1);
+    }
+    blit_text_centered_row(&mut img, value, 33, 3, value_color, 2);
 
-    let ch_num = 3u32;
-    let ch_den = 2u32;
-    let ch_gap = 2u32;
-    let ch_h = (8 * ch_num) / ch_den;
-    let margin_x = 8u32;
-    let row_gap = 10u32;
-    let bh = 20u32;
-    let row2_h = ch_h.max(bh);
-    let block_h = val_h + row_gap + row2_h;
-    let y0 = th.saturating_sub(block_h) / 2;
-    let val_y = y0;
-    let row2_top = y0 + val_h + row_gap;
-
-    blit_text_centered_row(
+    let inner = draw_bar(
         &mut img,
-        &value_str,
-        val_y,
-        val_scale,
-        Rgb([228u8, 228u8, 228u8]),
-        val_gap,
+        8,
+        66,
+        tw - 16,
+        20,
+        Rgb([42u8, 42u8, 42u8]),
+        Rgb([130u8, 130u8, 130u8]),
     );
-
-    let ch_n = label.chars().count() as u32;
-    let ch_char_w = (8 * ch_num) / ch_den;
-    let ch_px = ch_n
-        .saturating_mul(ch_char_w)
-        .saturating_add(ch_n.saturating_sub(1).saturating_mul(ch_gap));
-    let bar_pad = 8u32;
-    let bx = margin_x + ch_px + bar_pad;
-    let bw = tw.saturating_sub(bx + margin_x).max(24);
-    let by = row2_top + row2_h.saturating_sub(bh) / 2;
-    let ch_y = row2_top + row2_h.saturating_sub(ch_h) / 2;
-
-    blit_text_scaled_rational(
-        &mut img,
-        label,
-        margin_x,
-        ch_y,
-        ch_num,
-        ch_den,
-        Rgb([200u8, 200u8, 200u8]),
-        ch_gap,
-    );
-
-    let track = Rgb([42u8, 42u8, 42u8]);
-    let border = Rgb([130u8, 130u8, 130u8]);
-    let inner = draw_bar(&mut img, bx, by, bw, bh, track, border);
-
-    draw_bar_fill_gradient(&mut img, inner, n, |frac| {
-        vm_bar_color_for_db(VM_GAIN_MIN_DB + frac * span)
+    draw_bar_fill_gradient(&mut img, inner, level, |frac| {
+        flat_fill.unwrap_or_else(|| {
+            vm_bar_color_for_db(VM_GAIN_MIN_DB + frac * (VM_GAIN_MAX_DB - VM_GAIN_MIN_DB))
+        })
     });
-
-    DynamicImage::ImageRgb8(img)
+    img
 }
 
 /// Which page is showing: its name over one dot per page, the current one lit.
