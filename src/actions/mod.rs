@@ -14,6 +14,7 @@
 //! - `discord.user_volume` — Settings: optional `step`. Rotate to change selected user volume.
 //! - `discord.user_mute` — toggle local mute of the selected user.
 //! - `discord.users_page` — cycle overflow pages of voice-channel users.
+//! - `discord.cycle_user` — Settings: optional `offset`. Select the next / previous user.
 
 use std::{
     sync::Arc,
@@ -123,6 +124,7 @@ pub async fn dispatch(ctx: &ActionContext, d: Dispatch) -> Result<()> {
         "discord.user_volume" => discord::user_volume(ctx, &d.action, d.rotation).await,
         "discord.user_mute" => discord::user_mute(ctx, &d.action).await,
         "discord.users_page" => discord::users_page(ctx, &d.action, d.rotation).await,
+        "discord.cycle_user" => discord::cycle_user(ctx, &d.action, d.rotation).await,
         other => {
             warn!("unknown action: {}", other);
             Ok(())

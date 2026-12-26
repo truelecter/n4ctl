@@ -146,6 +146,9 @@ pub struct Slot {
     /// all `[[pages]]` instead of `image` / `image_on`.
     #[serde(default)]
     pub page_indicator: bool,
+    /// On a `discord_voice` page: shows which group of users is on the keys, e.g. `1/3`.
+    #[serde(default)]
+    pub discord_users_indicator: bool,
     /// Live default playback device level (0–100%) on this key; polled ~10×/s, instant wake on encoder.
     #[serde(default)]
     pub volume_display_system: bool,
@@ -186,6 +189,11 @@ fn validate(cfg: &Config) -> Result<()> {
         return Err(anyhow!("more than one page has default=true"));
     }
     for page in &cfg.pages {
+        if !page.discord_voice {
+            if let Some((slot, _)) = page.slots.iter().find(|(_, s)| s.discord_users_indicator) {
+                return Err(anyhow!("page {}: discord_users_indicator on {slot} needs discord_voice = true", page.name));
+            }
+        }
         if let Some(knob) = &page.discord_volume_knob {
             if !page.discord_voice {
                 return Err(anyhow!("page {}: discord_volume_knob needs discord_voice = true", page.name));

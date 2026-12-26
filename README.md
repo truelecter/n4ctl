@@ -77,6 +77,7 @@ Each slot can define:
 - `image` — PNG, JPEG, BMP, **GIF** (animated GIFs cycle on the key), or SVG path (resolved relative to the config file, or `[device].assets_root`). SVGs are rasterised to 112×112 on load and are the recommended format — they stay sharp and are trivial to recolour in a text editor.
 - `image_on` — alternate image for the "active" state (2-state icons)
 - `page_indicator` — `true` shows the current page's name and its position among all pages; pair it with `page.cycle` on a knob, on each page you want it
+- `discord_users_indicator` — `true` on a `discord_voice` page shows which group of people is on the keys, e.g. `2/3`; pair it with `discord.cycle_user` on the knob below
 - `on_press`, `on_release`, `on_rotate` — action tables (see below)
 
 ## Runtime behaviour
@@ -104,13 +105,14 @@ Swap colours by opening the SVG in any editor — e.g. `fill="#22c55e"` on `mic_
 | `discord.user_volume` | optional `step` | Change the selected Discord user's listen volume (0–200). Default binding: knob 0 rotate on a `discord_voice` page. |
 | `discord.user_mute` | — | Toggle local mute of the selected Discord user. Default: knob 0 press. |
 | `discord.users_page` | optional `offset` | Cycle overflow pages when the channel has more users than free keys. |
+| `discord.cycle_user` | optional `offset` | Select the next / previous person; on `on_rotate` it follows the turn direction. The keys scroll to show whoever is selected. |
 | `discord.select` | `user_id` | Select a voice-channel user (normally bound automatically). |
 
 Any slot key can be omitted; keys without an `image` just stay blank.
 
 ### Discord voice page
 
-A page with `discord_voice = true` fills keys with people currently in your Discord voice channel (you are omitted). List the keys to use in `discord_users`, e.g. `["key_0", "key_1", "key_2"]`; without it every **unconfigured** `key_*` is used. Press a user to select them (highlighted). Turn **knob 0** to change that user's listen volume; press it to local-mute them. Set `discord_volume_knob = "knob_1"` to use another knob. Nobody is selected until you press someone. Pressing the already-selected user also toggles local mute. If the channel has more users than user keys, the last of them becomes **MORE**; pressing it or swiping the strip shows the next group. The strip tile above the volume knob, unless configured, shows the selected user's volume. Discord's RPC has no separate volume for a user's stream.
+A page with `discord_voice = true` fills keys with people currently in your Discord voice channel (you are omitted). List the keys to use in `discord_users`, e.g. `["key_0", "key_1", "key_2"]`; without it every **unconfigured** `key_*` is used. Press a user to select them (highlighted). Turn **knob 0** to change that user's listen volume; press it to local-mute them. Set `discord_volume_knob = "knob_1"` to use another knob. Nobody is selected until you press someone or turn a knob bound to `discord.cycle_user`, which goes through everyone in the channel, including people who don't fit on the keys. Pressing the already-selected user also toggles local mute. If the channel has more users than user keys, the last of them becomes **MORE**; pressing it or swiping the strip shows the next group. The strip tile above the volume knob, unless configured, shows the selected user's volume. Discord's RPC has no separate volume for a user's stream.
 
 Configured slots on that page keep their own images and actions, so you can still put `page.next` on `key_9`.
 
@@ -134,6 +136,12 @@ name = "discord"
 discord_voice = true
 discord_users = ["key_0", "key_1", "key_2", "key_3", "key_4"]   # top row
 discord_volume_knob = "knob_0"
+
+[pages.slots.knob_1]
+on_rotate = { action = "discord.cycle_user" }   # turn to go through people
+
+[pages.slots.strip_1]
+discord_users_indicator = true   # which group of people is shown, e.g. 2/3
 
 [pages.slots.key_9]
 image = "assets/next_page.svg"

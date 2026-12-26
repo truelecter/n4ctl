@@ -550,18 +550,45 @@ pub fn render_page_indicator(name: &str, index: usize, count: usize) -> DynamicI
         gap,
     );
 
-    const MAX_DOTS: usize = 8;
     let y = 70u32;
     if count <= MAX_DOTS {
-        let (dot, space) = (8u32, 5u32);
-        let n = count as u32;
-        let x0 = tw.saturating_sub((n * (dot + space)).saturating_sub(space)) / 2;
-        for i in 0..n {
-            let color = if i as usize == index { accent } else { Rgb([70u8, 70u8, 78u8]) };
-            rect_fill(&mut img, x0 + i * (dot + space), y, dot, dot, color);
-        }
+        draw_page_dots(&mut img, index, count, y);
     } else {
         blit_text_centered_row(&mut img, &format!("{}/{count}", index + 1), y, 2, accent, 1);
+    }
+    DynamicImage::ImageRgb8(img)
+}
+
+/// Most pages that fit a tile as dots.
+const MAX_DOTS: usize = 8;
+
+/// One dot per page, centered, with the one at `index` lit.
+fn draw_page_dots(img: &mut ImageBuffer<Rgb<u8>, Vec<u8>>, index: usize, count: usize, y: u32) {
+    let (dot, space) = (8u32, 5u32);
+    let n = count as u32;
+    let x0 = img.width().saturating_sub((n * (dot + space)).saturating_sub(space)) / 2;
+    for i in 0..n {
+        let color = if i as usize == index { Rgb([88u8, 101u8, 242u8]) } else { Rgb([70u8, 70u8, 78u8]) };
+        rect_fill(img, x0 + i * (dot + space), y, dot, dot, color);
+    }
+}
+
+/// Which group of voice-channel users the keys show, as (number from 1, count),
+/// titled like the volume tiles. Dashes when there is nobody.
+pub fn render_discord_users_indicator(group: Option<(usize, usize)>) -> DynamicImage {
+    let (tw, th) = key_size_u32();
+    let mut img = ImageBuffer::from_pixel(tw, th, Rgb([0u8, 0u8, 0u8]));
+    blit_text_centered_row(&mut img, "PEOPLE", 6, 2, METER_DIM_COLOR, 1);
+    match group {
+        Some((page, pages)) => {
+            let text = format!("{page}/{pages}");
+            let scale = if text.len() <= 4 { 3 } else { 2 };
+            blit_text_centered_row(&mut img, &text, 33, scale, METER_VALUE_COLOR, 2);
+            if pages <= MAX_DOTS {
+                draw_page_dots(&mut img, page - 1, pages, 72);
+            }
+        }
+        None => blit_text_centered_row(&mut img, "--", 33, 3, METER_DIM_COLOR, 2),
     }
     DynamicImage::ImageRgb8(img)
 }

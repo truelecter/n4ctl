@@ -63,15 +63,26 @@ pub async fn users_page(ctx: &ActionContext, spec: &ActionSpec, rotation: Option
     } else {
         i32_field(spec, "offset", 1) as isize
     };
+    hub.cycle_page(offset, user_key_count(ctx).await).await;
+    ctx.handle().refresh_discord_page().await;
+    Ok(())
+}
+
+pub async fn cycle_user(ctx: &ActionContext, spec: &ActionSpec, rotation: Option<i32>) -> Result<()> {
+    let hub = ctx.discord()?;
+    let offset = rotation.unwrap_or_else(|| i32_field(spec, "offset", 1)) as isize;
+    hub.cycle_user(offset, user_key_count(ctx).await).await;
+    ctx.handle().refresh_discord_page().await;
+    Ok(())
+}
+
+/// How many keys of the open page show users.
+async fn user_key_count(ctx: &ActionContext) -> usize {
     let cfg = ctx.state.config.load_full();
     let page_name = ctx.state.current_page.lock().await.clone();
-    let slots = cfg
-        .pages
+    cfg.pages
         .iter()
         .find(|p| p.name == page_name)
         .map(|page| discord::user_keys(page).len())
-        .unwrap_or(0);
-    hub.cycle_page(offset, slots).await;
-    ctx.handle().refresh_discord_page().await;
-    Ok(())
+        .unwrap_or(0)
 }

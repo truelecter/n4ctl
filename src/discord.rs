@@ -155,6 +155,29 @@ impl DiscordHub {
         snap.page_offset = next * page_size;
     }
 
+    /// Move the selection by `offset` people, wrapping around, and show the group
+    /// that person is in. With nobody selected, start at the first person shown
+    /// (or the last person, going backwards).
+    pub async fn cycle_user(&self, offset: isize, slots: usize) {
+        let mut snap = self.snapshot.lock().await;
+        let n = snap.members.len();
+        if n == 0 || offset == 0 {
+            return;
+        }
+        let current = snap
+            .selected_user_id
+            .as_ref()
+            .and_then(|id| snap.members.iter().position(|m| &m.user_id == id));
+        let next = match current {
+            Some(i) => (i as isize + offset).rem_euclid(n as isize) as usize,
+            None if offset > 0 => visible_offset(&snap, slots),
+            None => n - 1,
+        };
+        snap.selected_user_id = Some(snap.members[next].user_id.clone());
+        let page_size = slots.saturating_sub(1).max(1);
+        snap.page_offset = if n > slots { next / page_size * page_size } else { 0 };
+    }
+
     /// Change the selected user's volume in the snapshot and return their id.
     /// Each step builds on the last one at once, without waiting for Discord, so
     /// fast knob turns add up. Follow with [`Self::sync_volume`].
@@ -1137,6 +1160,13 @@ pub fn user_keys(page: &crate::config::Page) -> Vec<crate::mapping::SlotId> {
     }
 }
 
+/// Index of the first member shown on `slots` user keys. People leaving can make
+/// the stored offset point past the end, or make groups unnecessary.
+fn visible_offset(snap: &DiscordSnapshot, slots: usize) -> usize {
+    let n = snap.members.len();
+    if n > slots && snap.page_offset < n { snap.page_offset } else { 0 }
+}
+
 /// Map the user keys of a discord page to members / pager.
 pub fn key_assignments(
     page: &crate::config::Page,
@@ -1155,8 +1185,9 @@ pub fn key_assignments(
         keys.len()
     };
 
+    let offset = visible_offset(snap, keys.len());
     for (i, slot) in keys.iter().take(member_slots).enumerate() {
-        let idx = snap.page_offset + i;
+        let idx = offset + i;
         if let Some(member) = snap.members.get(idx) {
             out.insert(*slot, DiscordKeyRole::Member(member.clone()));
         } else {
@@ -1166,7 +1197,7 @@ pub fn key_assignments(
     if overflow {
         if let Some(pager) = keys.get(member_slots) {
             let page_size = member_slots.max(1);
-            let page = snap.page_offset / page_size + 1;
+            let page = offset / page_size + 1;
             let pages = snap.members.len().div_ceil(page_size);
             out.insert(*pager, DiscordKeyRole::Pager { page, pages });
         }
@@ -1176,6 +1207,21 @@ pub fn key_assignments(
         }
     }
     out
+}
+
+/// Which group of users the keys show, as (number from 1, count). `None` with nobody there.
+pub fn users_group(
+    roles: &HashMap<crate::mapping::SlotId, DiscordKeyRole>,
+    snap: &DiscordSnapshot,
+) -> Option<(usize, usize)> {
+    if snap.members.is_empty() {
+        return None;
+    }
+    let pager = roles.values().find_map(|r| match r {
+        DiscordKeyRole::Pager { page, pages } => Some((*page, *pages)),
+        _ => None,
+    });
+    Some(pager.unwrap_or((1, 1)))
 }
 
 #[derive(Debug, Clone)]
@@ -1217,6 +1263,26 @@ mod tests {
         assert_eq!(hub.take_pending_volume("a").await, Some(200));
     }
 
+    #[tokio::test]
+    async fn cycling_users_scrolls_to_the_selected_one() {
+        let hub = DiscordHub::new();
+        let states: Vec<Value> = ["a", "b", "c", "d", "e"].iter().map(|id| voice_state(id, 100)).collect();
+        hub.cycle_user(1, 3).await; // nobody there: no-op
+        hub.snapshot.lock().await.members = parse_members(Some(&Value::Array(states)), None);
+        // Three keys: two people and the pager, so the groups are ab, cd, e.
+        for (step, id, offset) in
+            [(1, "a", 0), (1, "b", 0), (1, "c", 2), (2, "e", 4), (1, "a", 0), (-1, "e", 4), (-1, "d", 2)]
+        {
+            hub.cycle_user(step, 3).await;
+            let snap = hub.snapshot().await;
+            assert_eq!((snap.selected_user_id.as_deref(), snap.page_offset), (Some(id), offset));
+        }
+        // Enough keys again after people left: everyone is shown from the start.
+        let mut snap = hub.snapshot().await;
+        snap.members.truncate(3);
+        assert_eq!(visible_offset(&snap, 3), 0);
+    }
+
     #[test]
     fn users_fill_only_the_marked_keys() {
         use crate::mapping::SlotId::Key;
@@ -1236,10 +1302,12 @@ mod tests {
         assert_eq!(roles.len(), 3);
         assert!(matches!(&roles[&Key(1)], DiscordKeyRole::Member(m) if m.user_id == "b"));
         assert!(matches!(roles[&Key(2)], DiscordKeyRole::Pager { page: 1, pages: 2 }));
+        assert_eq!(users_group(&roles, &snap), Some((1, 2)));
 
         snap.members.pop();
         let roles = key_assignments(&page, &snap);
         assert!(matches!(&roles[&Key(2)], DiscordKeyRole::Member(m) if m.user_id == "c"));
+        assert_eq!(users_group(&roles, &snap), Some((1, 1)));
     }
 
     #[cfg(windows)]

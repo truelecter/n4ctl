@@ -145,6 +145,14 @@ on_press = { action = "page.prev" }
 # discord_users = ["key_0", "key_1", "key_2", "key_3", "key_4"]
 # discord_volume_knob = "knob_0"
 #
+# Turn to go through everyone in the channel, also those not on a key right now.
+# [pages.slots.knob_1]
+# on_rotate = { action = "discord.cycle_user" }
+#
+# Which group of people the keys show, e.g. 2/3.
+# [pages.slots.strip_1]
+# discord_users_indicator = true
+#
 # [pages.slots.key_9]
 # image = "assets/next_page.svg"
 # on_press = { action = "page.next" }

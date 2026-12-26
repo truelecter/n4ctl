@@ -362,6 +362,9 @@ fn classify_slot(cfg: &Config, page_name: &str, slot_cfg: &Slot, state: u8) -> S
         let index = cfg.pages.iter().position(|p| p.name == page_name).unwrap_or(0);
         return SlotRender::Static(render::render_page_indicator(page_name, index, cfg.pages.len()));
     }
+    if slot_cfg.discord_users_indicator {
+        return SlotRender::Clear; // painted by `paint_discord_slots`
+    }
     if let Some(vm_disp) = &slot_cfg.volume_display_voicemeeter {
         #[cfg(windows)]
         {
@@ -609,6 +612,14 @@ impl AppHandle {
             };
             if let Err(e) = self.inner.device.set_button_image(image_idx, fmt, img).await {
                 warn!("set_button_image discord {slot_id:?} (idx={image_idx}): {e}");
+            }
+        }
+
+        let group = crate::discord::users_group(&roles, &snap);
+        for (name, _) in page.slots.iter().filter(|(_, s)| s.discord_users_indicator) {
+            if let Some(image_idx) = SlotId::parse(name).and_then(|id| id.image_index()) {
+                let img = render::render_discord_users_indicator(group);
+                let _ = self.inner.device.set_button_image(image_idx, fmt, img).await;
             }
         }
 
