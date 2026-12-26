@@ -234,7 +234,15 @@ pub fn spawn(hub: Arc<DiscordHub>, handle: AppHandle, closed: CancellationToken)
             }
 
             set_status(&hub, &handle, DiscordStatus::Connecting).await;
-            match run_session(&hub, &handle, &discord_cfg).await {
+            let result = tokio::select! {
+                result = run_session(&hub, &handle, &discord_cfg) => result,
+                _ = credentials_changed(&handle, &discord_cfg) => {
+                    info!("Discord credentials changed in the config, reconnecting");
+                    *hub.cmd_tx.lock().await = None;
+                    continue;
+                }
+            };
+            match result {
                 Ok(()) => info!("Discord RPC session ended"),
                 Err(e) => {
                     warn!("Discord RPC session: {e:#}");
@@ -251,6 +259,20 @@ pub fn spawn(hub: Arc<DiscordHub>, handle: AppHandle, closed: CancellationToken)
             _ = run => {}
         }
     });
+}
+
+/// Resolves once a config reload has changed how we log in to Discord.
+async fn credentials_changed(handle: &AppHandle, used: &DiscordConfig) {
+    let key = |c: &DiscordConfig| {
+        (c.client_id.clone(), c.client_secret_value(), c.redirect_uri_value())
+    };
+    let used = key(used);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if handle.inner_config().discord.as_ref().map(key).as_ref() != Some(&used) {
+            return;
+        }
+    }
 }
 
 fn short_err(e: &anyhow::Error) -> String {
@@ -325,7 +347,22 @@ async fn authenticate(
     hub: &DiscordHub,
     handle: &AppHandle,
 ) -> Result<()> {
-    if let Some(stored) = load_tokens() {
+    if let Some(mut stored) = load_tokens() {
+        // The stored token keeps working after the client secret is replaced,
+        // so renew it now: that puts the new secret to use, or shows it is wrong.
+        let mark = secret_mark(cfg);
+        if mark.is_some() && stored.secret_mark != mark {
+            if let Some(refresh) = stored.refresh_token.clone() {
+                match refresh_access_token(cfg, &refresh).await {
+                    Ok(tokens) => {
+                        save_tokens(&tokens)?;
+                        info!("Discord token renewed with the new client secret");
+                        stored = tokens;
+                    }
+                    Err(e) => warn!("could not renew the Discord token with the new client secret: {e:#}"),
+                }
+            }
+        }
         match ipc
             .request("AUTHENTICATE", json!({ "access_token": stored.access_token }))
             .await
@@ -689,6 +726,17 @@ async fn set_user_mute(
 struct StoredTokens {
     access_token: String,
     refresh_token: Option<String>,
+    /// [`secret_mark`] of the client secret these tokens were issued with.
+    #[serde(default)]
+    secret_mark: Option<u64>,
+}
+
+/// Hash of the configured client secret, to notice when it was replaced.
+fn secret_mark(cfg: &DiscordConfig) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    cfg.client_secret_value()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 fn token_path() -> PathBuf {
@@ -749,7 +797,8 @@ async fn exchange_code(cfg: &DiscordConfig, code: &str) -> Result<StoredTokens> 
         .send()
         .await
         .context("POST oauth2/token")?;
-    token_response(resp).await
+    let tokens = token_response(resp).await?;
+    Ok(StoredTokens { secret_mark: secret_mark(cfg), ..tokens })
 }
 
 async fn refresh_access_token(cfg: &DiscordConfig, refresh_token: &str) -> Result<StoredTokens> {
@@ -768,7 +817,8 @@ async fn refresh_access_token(cfg: &DiscordConfig, refresh_token: &str) -> Resul
         .send()
         .await
         .context("POST oauth2/token refresh")?;
-    token_response(resp).await
+    let tokens = token_response(resp).await?;
+    Ok(StoredTokens { secret_mark: secret_mark(cfg), ..tokens })
 }
 
 async fn token_response(resp: reqwest::Response) -> Result<StoredTokens> {
@@ -794,6 +844,7 @@ async fn token_response(resp: reqwest::Response) -> Result<StoredTokens> {
     Ok(StoredTokens {
         access_token,
         refresh_token,
+        secret_mark: None,
     })
 }
 
