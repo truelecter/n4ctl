@@ -74,6 +74,7 @@ Each slot can define:
 
 - `image` — PNG, JPEG, BMP, **GIF** (animated GIFs cycle on the key), or SVG path (resolved relative to the config file, or `[device].assets_root`). SVGs are rasterised to 112×112 on load and are the recommended format — they stay sharp and are trivial to recolour in a text editor.
 - `image_on` — alternate image for the "active" state (2-state icons)
+- `page_indicator` — `true` shows the current page's name and its position among all pages; pair it with `page.cycle` on a knob, on each page you want it
 - `on_press`, `on_release`, `on_rotate` — action tables (see below)
 
 ## Runtime behaviour

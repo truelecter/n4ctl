@@ -407,6 +407,70 @@ pub fn render_voicemeeter_gain_meter(db: f32, label: &str) -> DynamicImage {
     DynamicImage::ImageRgb8(img)
 }
 
+/// Which page is showing: its name over one dot per page, the current one lit.
+/// Too many pages for dots show as `3/12`.
+pub fn render_page_indicator(name: &str, index: usize, count: usize) -> DynamicImage {
+    let (tw, th) = key_size_u32();
+    let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_pixel(tw, th, Rgb([0u8, 0u8, 0u8]));
+    let accent = Rgb([88u8, 101u8, 242u8]);
+
+    // The largest text size the name fits at, as (numerator, denominator).
+    let label = truncate_label(name, 12);
+    let chars = label.chars().count() as u32;
+    let gap = 1u32;
+    let width = |num: u32, den: u32| chars * (8 * num / den + gap) - gap;
+    let (num, den) = [(3, 1), (2, 1), (3, 2)]
+        .into_iter()
+        .find(|&(num, den)| width(num, den) <= tw - 8)
+        .unwrap_or((1, 1));
+    let text_h = 8 * num / den;
+    blit_text_scaled_rational(
+        &mut img,
+        &label,
+        tw.saturating_sub(width(num, den)) / 2,
+        44u32.saturating_sub(text_h / 2),
+        num,
+        den,
+        Rgb([235u8, 235u8, 235u8]),
+        gap,
+    );
+
+    const MAX_DOTS: usize = 8;
+    let y = 70u32;
+    if count <= MAX_DOTS {
+        let (dot, space) = (8u32, 5u32);
+        let n = count as u32;
+        let x0 = tw.saturating_sub((n * (dot + space)).saturating_sub(space)) / 2;
+        for i in 0..n {
+            let color = if i as usize == index { accent } else { Rgb([70u8, 70u8, 78u8]) };
+            rect_fill(&mut img, x0 + i * (dot + space), y, dot, dot, color);
+        }
+    } else {
+        blit_text_centered_row(&mut img, &format!("{}/{count}", index + 1), y, 2, accent, 1);
+    }
+    DynamicImage::ImageRgb8(img)
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out.push('?');
+        }
+    }
+    if out.is_empty() {
+        "?".to_string()
+    } else {
+        out
+    }
+}
+
 /// Placeholder when a volume source is unavailable (e.g. Voicemeeter on non-Windows).
 #[cfg(not(windows))]
 pub fn render_volume_stub(message: &str) -> DynamicImage {

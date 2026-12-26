@@ -17,6 +17,9 @@
 # `clock = true` on a key/strip slot draws a live local-time `HH:MM` readout
 # (updated every second) instead of a static `image`.
 #
+# `page_indicator = true` shows the current page's name and position. Give it, and
+# a knob with `on_rotate = { action = "page.cycle" }`, to every page you want them on.
+#
 # `volume_display_system = true` shows the default playback device level (bar + %),
 # polled ~10×/s and refresh immediately when you turn a volume encoder (Windows).
 #
@@ -87,10 +90,23 @@ on_press = { action = "hotkey", keys = ["Ctrl", "Shift", "M"] }
 # goes to the previous page and swiping right to the next.
 on_rotate = { action = "page.cycle" }
 
+# Turn knob 3 to change pages; the strip tile above it shows which one is open.
+[pages.slots.knob_3]
+on_rotate = { action = "page.cycle" }
+
+[pages.slots.strip_3]
+page_indicator = true
+
 # --- Second page ------------------------------------------------------------
 
 [[pages]]
 name = "media"
+
+[pages.slots.knob_3]
+on_rotate = { action = "page.cycle" }
+
+[pages.slots.strip_3]
+page_indicator = true
 
 [pages.slots.key_0]
 image = "assets/media_play_pause.svg"

@@ -47,6 +47,9 @@ pub struct StateInner {
     /// Bumped at the start of every full re-render so GIF loops stop before HID
     /// writes even when `abort`/`await` does not preempt an in-flight transfer.
     pub gif_display_epoch: AtomicU64,
+    /// Held while painting the page, so quick page changes (e.g. from a knob)
+    /// never interleave keys of two pages on the device.
+    pub render_lock: Mutex<()>,
     /// Cancelled when the device session ends. Background tasks that hold this
     /// state must stop on it, or they outlive a device reconnect.
     pub closed: CancellationToken,
@@ -123,6 +126,7 @@ impl AppState {
             reload_tx,
             slot_tasks: std::sync::Mutex::new(HashMap::new()),
             gif_display_epoch: AtomicU64::new(0),
+            render_lock: Mutex::new(()),
             closed: CancellationToken::new(),
             action_ctx: StdMutex::new(None),
             vm_mute_poll_started: AtomicBool::new(false),
@@ -276,9 +280,13 @@ fn slot_render_name(kind: &SlotRender) -> &'static str {
 }
 
 #[cfg_attr(not(windows), allow(unused_variables))]
-fn classify_slot(cfg: &Config, slot_cfg: &Slot, state: u8) -> SlotRender {
+fn classify_slot(cfg: &Config, page_name: &str, slot_cfg: &Slot, state: u8) -> SlotRender {
     if slot_cfg.clock {
         return SlotRender::Clock;
+    }
+    if slot_cfg.page_indicator {
+        let index = cfg.pages.iter().position(|p| p.name == page_name).unwrap_or(0);
+        return SlotRender::Static(render::render_page_indicator(page_name, index, cfg.pages.len()));
     }
     if let Some(vm_disp) = &slot_cfg.volume_display_voicemeeter {
         #[cfg(windows)]
@@ -360,6 +368,7 @@ impl AppHandle {
         if slots.is_empty() {
             return Ok(());
         }
+        let _render = self.inner.render_lock.lock().await;
         let cfg = self.inner.config.load_full();
         let page_name = self.inner.current_page.lock().await.clone();
         let Some(page) = cfg.pages.iter().find(|p| p.name == page_name) else {
@@ -377,7 +386,7 @@ impl AppHandle {
             let Some(slot_cfg) = page.slots.get(&slot_id.to_config_key()) else {
                 continue;
             };
-            let kind = classify_slot(&cfg, slot_cfg, *states.get(&slot_id).unwrap_or(&0));
+            let kind = classify_slot(&cfg, &page.name, slot_cfg, *states.get(&slot_id).unwrap_or(&0));
             self.paint_slot(slot_id, image_idx, kind, this_epoch, false).await;
         }
         self.inner.device.flush().await.ok();
@@ -389,28 +398,46 @@ impl AppHandle {
         // epoch and bail out without calling `set_button_image` for old content.
         let prev_epoch = self.inner.gif_display_epoch.fetch_add(1, Ordering::AcqRel);
         let this_epoch = prev_epoch.wrapping_add(1);
+        // A newer render bumps the epoch before it waits for the lock, and reads
+        // the page only once it holds it: when ours is stale, that one paints.
+        let superseded =
+            || self.inner.gif_display_epoch.load(Ordering::Acquire) != this_epoch;
 
+        let _render = self.inner.render_lock.lock().await;
+        if superseded() {
+            return Ok(());
+        }
         self.shutdown_gif_tasks().await;
 
         let cfg = self.inner.config.load_full();
-        let page_name = self.inner.current_page.lock().await.clone();
-        let page = cfg
-            .pages
-            .iter()
-            .find(|p| p.name == page_name)
-            .context("current page not found")?;
+        let page = {
+            let mut current = self.inner.current_page.lock().await;
+            match cfg.pages.iter().find(|p| p.name == *current) {
+                Some(page) => page,
+                // The open page was removed or renamed by a config reload.
+                None => {
+                    let page = cfg.default_page().context("config has no pages")?;
+                    info!("page {:?} no longer exists, showing {:?}", *current, page.name);
+                    *current = page.name.clone();
+                    page
+                }
+            }
+        };
 
         let states = self.inner.slot_states.lock().await.clone();
         self.inner.device.clear_all_button_images().await.ok();
         self.inner.device.flush().await.ok();
 
         for slot_id in SlotId::all_displayed() {
+            if superseded() {
+                return Ok(());
+            }
             let Some(image_idx) = slot_id.image_index() else { continue };
             let Some(slot_cfg) = page.slots.get(&slot_id.to_config_key()) else {
                 let _ = self.inner.device.clear_button_image(image_idx).await;
                 continue;
             };
-            let kind = classify_slot(&cfg, slot_cfg, *states.get(&slot_id).unwrap_or(&0));
+            let kind = classify_slot(&cfg, &page.name, slot_cfg, *states.get(&slot_id).unwrap_or(&0));
             self.paint_slot(slot_id, image_idx, kind, this_epoch, true).await;
         }
         self.inner.device.flush().await.ok();
@@ -724,12 +751,13 @@ impl AppHandle {
         if cfg.pages.is_empty() {
             return Ok(());
         }
-        let cur = self.inner.current_page.lock().await.clone();
-        let idx = cfg.pages.iter().position(|p| p.name == cur).unwrap_or(0) as isize;
-        let n = cfg.pages.len() as isize;
-        let new = ((idx + offset) % n + n) % n;
-        let new_name = cfg.pages[new as usize].name.clone();
-        *self.inner.current_page.lock().await = new_name;
+        {
+            // One lock for the read and the write, so fast turns don't lose steps.
+            let mut current = self.inner.current_page.lock().await;
+            let idx = cfg.pages.iter().position(|p| p.name == *current).unwrap_or(0) as isize;
+            let new = (idx + offset).rem_euclid(cfg.pages.len() as isize);
+            *current = cfg.pages[new as usize].name.clone();
+        }
         self.render_current_page().await
     }
 

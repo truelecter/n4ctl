@@ -86,6 +86,10 @@ pub struct Slot {
     /// instead of loading `image` / `image_on` from disk.
     #[serde(default)]
     pub clock: bool,
+    /// When true, the slot shows the current page's name and its position among
+    /// all `[[pages]]` instead of `image` / `image_on`.
+    #[serde(default)]
+    pub page_indicator: bool,
     /// Live default playback device level (0–100%) on this key; polled ~10×/s, instant wake on encoder.
     #[serde(default)]
     pub volume_display_system: bool,
