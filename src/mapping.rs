@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::inputs::{DISPLAYED_KEYS, ROW_KEYS, STRIP_KEYS, SWIPE_ENCODER};
 
+/// Image index that no physical display shows (see [`SlotId::image_index`]).
+pub const UNUSED_IMAGE_INDEX: u8 = 4;
+
 /// Logical slot referring to a physical control on the N4.
 ///
 /// * `Key(0..=4)`  -> row 1 (upper), keys 1.1..1.5.

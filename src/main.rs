@@ -336,12 +336,19 @@ async fn run_session(config_path: &Path, shutdown: &CancellationToken) -> Result
     let keepalive_task = {
         let d = app.device_arc();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
             loop {
                 tick.tick().await;
                 if let Err(e) = d.keep_alive().await {
                     warn!("keepalive error: {e}");
                 }
+                // The N4E has dropped off USB 10 s after the last input when nothing
+                // was drawn since, despite `keep_alive`. Pages with a clock or meter
+                // never did; for the others, write a blank to the image index no
+                // display uses.
+                let blank = render::solid_tile([0, 0, 0]);
+                let _ = d.set_button_image(mapping::UNUSED_IMAGE_INDEX, render::key_format(), blank).await;
+                let _ = d.flush().await;
             }
         })
     };
