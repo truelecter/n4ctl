@@ -86,10 +86,19 @@ async fn ensure(ctx: &ActionContext) -> Result<()> {
         Ok(stream) => {
             let inner = ctx.state.clone();
             let obs_slot = ctx.obs.clone();
+            let closed = inner.closed.clone();
             tokio::spawn(async move {
                 let handle = AppHandle::from_inner(inner);
                 tokio::pin!(stream);
-                while let Some(event) = stream.next().await {
+                loop {
+                    let event = tokio::select! {
+                        _ = closed.cancelled() => break,
+                        event = stream.next() => event,
+                    };
+                    let Some(event) = event else {
+                        warn!("OBS event stream closed");
+                        break;
+                    };
                     match event {
                         Event::CurrentProgramSceneChanged { id } => {
                             handle.sync_obs_scene(&id.name).await;
@@ -100,7 +109,6 @@ async fn ensure(ctx: &ActionContext) -> Result<()> {
                         _ => {}
                     }
                 }
-                warn!("OBS event stream closed");
                 // Drop the cached client so the next OBS action re-connects.
                 *obs_slot.lock().await = None;
             });

@@ -68,7 +68,7 @@ impl ActionContext {
             obs: Arc::new(Mutex::new(None)),
             obs_backoff: Mutex::new(None),
             #[cfg(windows)]
-            vm: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            vm: voicemeeter::shared_remote(),
             #[cfg(not(windows))]
             vm: Mutex::new(None),
             volume: system_volume::VolumeBackend::new(),

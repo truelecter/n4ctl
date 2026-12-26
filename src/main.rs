@@ -255,11 +255,12 @@ async fn run_map_mode() -> Result<()> {
 }
 
 pub async fn run_main(config_path: PathBuf, shutdown: CancellationToken) -> Result<()> {
+    let mut last_page = None;
     loop {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        match run_session(&config_path, &shutdown).await {
+        match run_session(&config_path, &shutdown, &mut last_page).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 warn!("session ended: {e:?}; reconnecting in 2s");
@@ -274,8 +275,13 @@ pub async fn run_main(config_path: PathBuf, shutdown: CancellationToken) -> Resu
 
 /// One "session" = open device, render, run event loop. Returns on fatal
 /// device/read error so the outer loop can reconnect, or cleanly when
-/// `shutdown` is cancelled (service Stop, Ctrl-C wiring, …).
-async fn run_session(config_path: &Path, shutdown: &CancellationToken) -> Result<()> {
+/// `shutdown` is cancelled (service Stop, Ctrl-C wiring, …). `last_page` carries
+/// the open page over to the next session.
+async fn run_session(
+    config_path: &Path,
+    shutdown: &CancellationToken,
+    last_page: &mut Option<String>,
+) -> Result<()> {
     info!("Loading config from {}", config_path.display());
     let cfg = config::load(config_path).with_context(|| format!("load config {}", config_path.display()))?;
 
@@ -292,7 +298,7 @@ async fn run_session(config_path: &Path, shutdown: &CancellationToken) -> Result
 
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
 
-    let app = AppState::new(cfg, dev).await?;
+    let app = AppState::new(cfg, dev, last_page.as_deref()).await?;
     app.render_current_page().await?;
 
     // Separate channel to signal device failure from the input task.
@@ -442,6 +448,7 @@ async fn run_session(config_path: &Path, shutdown: &CancellationToken) -> Result
         power_listener.abort();
     }
 
+    *last_page = Some(app.current_page().await);
     app.clone_handle().shutdown_gif_tasks().await;
     input_task.abort();
     watcher_task.abort();

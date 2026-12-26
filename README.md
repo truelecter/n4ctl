@@ -81,7 +81,7 @@ Each slot can define:
 - **Hot reload.** Saving `config.toml` re-parses, validates and re-renders without restart.
 - **OBS sync.** On connect `n4ctl` subscribes to OBS events and updates scene / virtual-cam icons as you change things in OBS itself.
 - **Voicemeeter sync.** A background poller (~400 ms) mirrors each `voicemeeter.mute` slot's state from the live Voicemeeter session.
-- **Auto reconnect.** If the device disappears or a read stream errors out repeatedly, the session tears down and is re-established with a 2 s backoff — no process restart needed.
+- **Auto reconnect.** If the device disappears or a read stream errors out repeatedly, the session tears down and is re-established with a 2 s backoff, on the page that was open — no process restart needed.
 
 Swap colours by opening the SVG in any editor — e.g. `fill="#22c55e"` on `mic_on.svg`. Changes are picked up on the next hot reload.
 

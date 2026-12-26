@@ -15,6 +15,7 @@ use image::DynamicImage;
 use mirajazz::device::Device;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -46,6 +47,9 @@ pub struct StateInner {
     /// Bumped at the start of every full re-render so GIF loops stop before HID
     /// writes even when `abort`/`await` does not preempt an in-flight transfer.
     pub gif_display_epoch: AtomicU64,
+    /// Cancelled when the device session ends. Background tasks that hold this
+    /// state must stop on it, or they outlive a device reconnect.
+    pub closed: CancellationToken,
     /// Wired after [`AppState`] construction so rendering can use the shared Voicemeeter client.
     pub action_ctx: StdMutex<Option<std::sync::Weak<ActionContext>>>,
     /// Voicemeeter mute poll task is started once after the first successful Remote init.
@@ -84,16 +88,29 @@ pub struct AppState {
     ctx: Arc<ActionContext>,
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.handle.inner.closed.cancel();
+    }
+}
+
 impl AppState {
-    pub async fn new(cfg: Config, device: Device) -> Result<Self> {
+    /// `resume_page` is the page to open if it still exists, so a device
+    /// reconnect does not throw the user back to the default page.
+    pub async fn new(cfg: Config, device: Device, resume_page: Option<&str>) -> Result<Self> {
         let initial_page = cfg
             .pages
             .iter()
-            .find(|p| p.default)
-            .or_else(|| cfg.pages.first())
+            .find(|p| Some(p.name.as_str()) == resume_page)
+            .or_else(|| cfg.default_page())
             .context("config has no pages")?
             .name
             .clone();
+        #[cfg(windows)]
+        let has_vm_mute = cfg.pages.iter().flat_map(|p| p.slots.values()).any(|s| {
+            s.on_press.as_ref().and_then(|a| a.get("action")).and_then(|v| v.as_str())
+                == Some("voicemeeter.mute")
+        });
 
         let (reload_tx, reload_rx) = mpsc::unbounded_channel();
 
@@ -106,6 +123,7 @@ impl AppState {
             reload_tx,
             slot_tasks: std::sync::Mutex::new(HashMap::new()),
             gif_display_epoch: AtomicU64::new(0),
+            closed: CancellationToken::new(),
             action_ctx: StdMutex::new(None),
             vm_mute_poll_started: AtomicBool::new(false),
             volume_meter_wake: Notify::new(),
@@ -114,6 +132,11 @@ impl AppState {
         let ctx = Arc::new(ActionContext::new(inner.clone()).await);
         if let Ok(mut slot) = inner.action_ctx.lock() {
             *slot = Some(Arc::downgrade(&ctx));
+        }
+        // Mute icons need the poll even on a page without a Voicemeeter meter.
+        #[cfg(windows)]
+        if has_vm_mute {
+            tokio::spawn(actions::voicemeeter::start_mute_poll(ctx.clone()));
         }
 
         Ok(Self {
@@ -125,6 +148,10 @@ impl AppState {
 
     pub fn device(&self) -> &Device {
         &self.handle.inner.device
+    }
+
+    pub async fn current_page(&self) -> String {
+        self.handle.inner.current_page.lock().await.clone()
     }
 
     pub fn device_arc(&self) -> Arc<Device> {
@@ -429,7 +456,7 @@ impl AppHandle {
                     return;
                 };
                 let holder = actx.vm.clone();
-                let (db0, created0) = match tokio::task::spawn_blocking({
+                let db0 = match tokio::task::spawn_blocking({
                     let h = holder.clone();
                     let t = target.clone();
                     move || crate::actions::voicemeeter::vm_init_and_read_gain_db(&h, &t)
@@ -450,10 +477,7 @@ impl AppHandle {
                         return;
                     }
                 };
-                crate::actions::voicemeeter::try_spawn_vm_mute_poll_after_init(
-                    actx.as_ref(),
-                    created0,
-                );
+                crate::actions::voicemeeter::try_spawn_vm_mute_poll_after_init(actx.as_ref());
                 let img0 = render::render_voicemeeter_gain_meter(db0, &label);
                 if let Err(e) = self
                     .inner
@@ -476,7 +500,6 @@ impl AppHandle {
                         async move {
                             let db = tokio::task::spawn_blocking(move || {
                                 crate::actions::voicemeeter::vm_init_and_read_gain_db(&h, &t)
-                                    .map(|(d, _)| d)
                             })
                             .await
                             .ok()?

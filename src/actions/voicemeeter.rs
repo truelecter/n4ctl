@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 #[cfg(windows)]
 use std::collections::HashMap;
 #[cfg(windows)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(windows)]
 use tracing::debug;
@@ -127,11 +127,19 @@ fn format_script_float(v: f32) -> String {
     }
 }
 
-/// Obtain a live [`VoicemeeterRemote`] handle (lazily initializing on first use),
-/// run `f` under the DLL's serialization lock, and return its result alongside
-/// a flag that's `true` if this call is the one that created the remote.
+/// The process-wide Voicemeeter client, shared by every device session.
 ///
-/// Call sites that only need the "created" signal ignore the `R` via `()`.
+/// It must never be dropped: the crate logs out with the last handle and then
+/// refuses to log in again until the process restarts. Owning it per session
+/// would break Voicemeeter after a device reconnect.
+#[cfg(windows)]
+pub(crate) fn shared_remote() -> Arc<Mutex<Option<::voicemeeter::VoicemeeterRemote>>> {
+    static REMOTE: OnceLock<Arc<Mutex<Option<::voicemeeter::VoicemeeterRemote>>>> = OnceLock::new();
+    REMOTE.get_or_init(Default::default).clone()
+}
+
+/// Obtain a live [`VoicemeeterRemote`] handle (lazily initializing on first use)
+/// and run `f` under the DLL's serialization lock.
 ///
 /// Recovery note: the cached remote's [`VoicemeeterApplication`] is captured
 /// once at login. If we logged in while Voicemeeter was unreachable (e.g.
@@ -148,13 +156,11 @@ fn format_script_float(v: f32) -> String {
 pub(crate) fn vm_with<R>(
     holder: &std::sync::Arc<std::sync::Mutex<Option<::voicemeeter::VoicemeeterRemote>>>,
     f: impl FnOnce(&::voicemeeter::VoicemeeterRemote) -> R,
-) -> Result<(R, bool)> {
+) -> Result<R> {
     let mut guard = lock_sync(holder);
-    let mut created = false;
     if guard.is_none() {
         let v = ::voicemeeter::VoicemeeterRemote::new().map_err(|e| anyhow!("{e}"))?;
         *guard = Some(v);
-        created = true;
     }
     if let Some(vm) = guard.as_mut() {
         if vm.program == ::voicemeeter::types::VoicemeeterApplication::None {
@@ -168,12 +174,11 @@ pub(crate) fn vm_with<R>(
         .ok_or_else(|| anyhow!("voicemeeter init failed"))?
         .clone();
     drop(guard);
-    let out = with_voicemeeter_io(|| {
+    Ok(with_voicemeeter_io(|| {
         // Driving the dirty flag makes subsequent `get()` reads reflect live state.
         let _ = vm.is_parameters_dirty();
         f(&vm)
-    });
-    Ok((out, created))
+    }))
 }
 
 /// Force-refresh the cached Voicemeeter [`VoicemeeterApplication`] without
@@ -219,21 +224,29 @@ fn poll_mutes(
     })
 }
 
-/// Init if needed, then read gain (for meters). `bool` is `true` when this call created the client.
+/// Init if needed, then read gain (for meters).
 #[cfg(windows)]
 pub(crate) fn vm_init_and_read_gain_db(
     holder: &std::sync::Arc<std::sync::Mutex<Option<::voicemeeter::VoicemeeterRemote>>>,
     target: &VmTarget,
-) -> Result<(f32, bool)> {
-    let (db_opt, created) = vm_with(holder, |vm| target.gain_get(vm))?;
-    Ok((db_opt.unwrap_or(-60.0), created))
+) -> Result<f32> {
+    Ok(vm_with(holder, |vm| target.gain_get(vm))?.unwrap_or(-60.0))
 }
 
+/// Log in to Voicemeeter if needed and start this session's mute poll.
 #[cfg(windows)]
-pub(crate) fn try_spawn_vm_mute_poll_after_init(ctx: &ActionContext, created: bool) {
-    if !created {
-        return;
+pub(crate) async fn start_mute_poll(ctx: Arc<ActionContext>) {
+    let holder = ctx.vm.clone();
+    match tokio::task::spawn_blocking(move || vm_with(&holder, |_| ())).await {
+        Ok(Ok(())) => try_spawn_vm_mute_poll_after_init(&ctx),
+        Ok(Err(e)) => debug!("voicemeeter mute poll not started: {e}"),
+        Err(e) => debug!("voicemeeter mute poll join error: {e}"),
     }
+}
+
+/// Start this session's mute poll, once. Call after the client is initialised.
+#[cfg(windows)]
+pub(crate) fn try_spawn_vm_mute_poll_after_init(ctx: &ActionContext) {
     use std::sync::atomic::Ordering;
     if ctx
         .state
@@ -245,11 +258,15 @@ pub(crate) fn try_spawn_vm_mute_poll_after_init(ctx: &ActionContext, created: bo
     }
     let holder = ctx.vm.clone();
     let inner = ctx.state.clone();
+    let closed = inner.closed.clone();
     tokio::spawn(async move {
         let handle = crate::state::AppHandle::from_inner(inner);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(400));
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = closed.cancelled() => return,
+                _ = tick.tick() => {}
+            }
             let params = handle.list_vm_mute_params().await;
             if params.is_empty() {
                 continue;
@@ -289,13 +306,13 @@ pub async fn gain(ctx: &ActionContext, spec: &ActionSpec, rotation: Option<i32>)
     let script = format!("{} {op} {mag};\r", target.gain_script_prefix());
 
     let holder = ctx.vm.clone();
-    let (set_res, created) = tokio::task::spawn_blocking(move || {
+    let set_res = tokio::task::spawn_blocking(move || {
         vm_with(&holder, |vm| vm.set_parameters(&script))
     })
     .await
     .map_err(|e| anyhow!("{e}"))??;
     set_res.map_err(|e| anyhow!("{e}"))?;
-    try_spawn_vm_mute_poll_after_init(ctx, created);
+    try_spawn_vm_mute_poll_after_init(ctx);
     ctx.state.volume_meter_wake.notify_waiters();
     Ok(())
 }
@@ -311,14 +328,14 @@ pub async fn mute_toggle(ctx: &ActionContext, spec: &ActionSpec) -> Result<()> {
 
     // Always read the DLL mute flag here. `vm_mute_latch` can lag Voicemeeter UI / macros
     // (we merge the poll into the latch, but a press must not use a stale latch as baseline).
-    let (prev_from_vm, created_read) = tokio::task::spawn_blocking({
+    let prev_from_vm = tokio::task::spawn_blocking({
         let h = holder.clone();
         let t = target.clone();
         move || vm_with(&h, |vm| t.mute_get(vm))
     })
     .await
     .map_err(|e| anyhow!("{e}"))??;
-    try_spawn_vm_mute_poll_after_init(ctx, created_read);
+    try_spawn_vm_mute_poll_after_init(ctx);
 
     let prev_muted = match prev_from_vm {
         Some(b) => b,
@@ -342,7 +359,7 @@ pub async fn mute_toggle(ctx: &ActionContext, spec: &ActionSpec) -> Result<()> {
     let set_res = tokio::task::spawn_blocking({
         let h = holder.clone();
         let t = target.clone();
-        move || vm_with(&h, |vm| t.mute_set(vm, next_muted)).map(|(r, _)| r)
+        move || vm_with(&h, |vm| t.mute_set(vm, next_muted))
     })
     .await
     .map_err(|e| anyhow!("{e}"))?;

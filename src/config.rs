@@ -52,6 +52,13 @@ fn default_vm_flavor() -> String {
     "potato".to_string()
 }
 
+impl Config {
+    /// The page shown at startup, and when the open page is gone from the config.
+    pub fn default_page(&self) -> Option<&Page> {
+        self.pages.iter().find(|p| p.default).or_else(|| self.pages.first())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
